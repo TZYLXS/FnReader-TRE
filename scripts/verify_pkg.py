@@ -9,7 +9,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 DIST = ROOT / "dist"
-EXPECT = "0.4"
+EXPECT = "0.5"
 
 
 def ar_members(path):
@@ -106,3 +106,4 @@ def main():
 
 if __name__ == "__main__":
     sys.exit(main())
+

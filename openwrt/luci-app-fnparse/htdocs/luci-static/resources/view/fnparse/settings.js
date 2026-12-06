@@ -11,6 +11,7 @@ var callUSB = rpc.declare({ object: 'fnparse', method: 'usb', expect: {} });
 var callLogs = rpc.declare({ object: 'fnparse', method: 'logs', params: [ 'lines' ], expect: {} });
 var callClear = rpc.declare({ object: 'fnparse', method: 'clearcache', params: [ 'all' ], expect: {} });
 var callRestart = rpc.declare({ object: 'fnparse', method: 'restart', expect: {} });
+var callReset = rpc.declare({ object: 'fnparse', method: 'resetdevice', expect: {} });
 
 function fmtTime(ts) {
 	if (!ts)
@@ -77,6 +78,10 @@ return view.extend({
 				row(_('令牌'), st.tokenSet ? _('已配置') : _('未配置')),
 				row(_('设备 ID'), st.deviceId),
 				row(_('设备名'), st.deviceName),
+				row(_('设备密钥'), st.secretSet
+					? (_('已保存') + (st.secretLegacy ? _('（宽限期，未校验）') : ''))
+					: _('未签发（下次领取时由服务端下发）')),
+				st.authError ? row(_('密钥异常'), st.authError) : '',
 				row(_('服务端连通'), [ dot(st.serverOk), st.serverOk ? _('正常') : _('异常') ]),
 				row(_('解析缓存'), usage),
 				row(_('队列/完成/失败'), (st.inflight || 0) + ' / ' + (st.done || 0) + ' / ' + (st.failed || 0)),
@@ -137,6 +142,19 @@ return view.extend({
 						});
 					})
 				}, _('清空缓存')),
+				E('button', {
+					'class': 'btn cbi-button cbi-button-reset',
+					click: ui.createHandlerFn(self, function() {
+						if (!confirm(_('重置设备身份会清除本地设备密钥并换一个新的设备 ID，服务端按新设备重新签发密钥（旧设备记录 24 小时后自动消失，评分从 50 重算）。仅在「密钥异常」或换过 U 盘时使用。继续？')))
+							return;
+						return callReset().then(function() {
+							ui.addNotification(null, E('p', {}, _('设备身份已重置，引擎重启中')), 'info');
+							setTimeout(function() { location.reload(); }, 2000);
+						}).catch(function(err) {
+							ui.addNotification(null, E('p', {}, _('重置失败：') + err), 'error');
+						});
+					})
+				}, _('重置设备身份')),
 				E('button', {
 					'class': 'btn cbi-button cbi-button-apply',
 					click: ui.createHandlerFn(self, function() {

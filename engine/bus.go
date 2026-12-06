@@ -3,7 +3,9 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"net/http"
 	"os"
 	"strings"
 	"sync"
@@ -17,9 +19,10 @@ import (
 //
 // 关于「隐藏分最高 50」：服务端隐藏分由 server.js 内部维护（成功 +4 / 失败 −8），
 // 客户端没有字段可以直接覆盖，因此无法把分数真正写死。插件用两个手段实现等效效果：
-//   1) 只领 media 类——即使服务端误派 book/content，也立即回传失败（−8 分），
-//      分数涨上去后会被打回来，无法稳定维持高分；
-//   2) 单线程 + 每次只领 1 个，减少成功加分频率。
+//  1. 只领 media 类——即使服务端误派 book/content，也立即回传失败（−8 分），
+//     分数涨上去后会被打回来，无法稳定维持高分；
+//  2. 单线程 + 每次只领 1 个，减少成功加分频率。
+//
 // 因此插件实际只会停留在低分档（<55，media only），等同于「隐藏分封顶 50」。
 const (
 	busWorkers     = 1
@@ -47,6 +50,9 @@ type Engine struct {
 	mu    sync.Mutex
 	inIDs map[string]bool
 	inSha map[string]bool
+
+	authFails   int
+	authBlocked bool
 }
 
 func newEngine(cfg *Config, log *Logger, version string) *Engine {
@@ -81,6 +87,15 @@ func shaFromPayload(raw json.RawMessage) string {
 	return strings.ToLower(p.Sha1)
 }
 
+// payloadSource 取 media 任务的书源地址（bookSourceUrl）。
+func payloadSource(raw json.RawMessage) string {
+	var p struct {
+		Source string `json:"source"`
+	}
+	_ = json.Unmarshal(raw, &p)
+	return strings.TrimSpace(p.Source)
+}
+
 // Run 阻塞运行直到 ctx 取消。
 func (e *Engine) Run(ctx context.Context) error {
 	e.mu.Lock()
@@ -98,11 +113,15 @@ func (e *Engine) Run(ctx context.Context) error {
 	// 设备 id 需要缓存目录（随机兜底时落盘），先尝试解析
 	if root, err := e.cache.Resolve(); err == nil {
 		e.cache.setRoot(root)
+		e.api.setRoot(root)
 		e.api.devID = deriveDeviceID(root)
 	} else {
 		e.api.devID = deriveDeviceID("")
 	}
 	e.log.Infof("设备标识 %s（%s）", e.api.devID, e.api.devName)
+	if e.api.hasSecret() {
+		e.log.Infof("已载入设备密钥（4.0.27+ 软总线认证）")
+	}
 
 	e.st = newStateStore(stateFilePath(e.cache.Root()))
 	e.st.update(func(s *State) {
@@ -113,6 +132,7 @@ func (e *Engine) Run(ctx context.Context) error {
 		s.DeviceName = e.api.devName
 		s.Server = e.cfg.Server
 		s.TokenSet = e.cfg.Token != ""
+		s.SecretSet = e.api.hasSecret()
 		s.LogPath = e.log.Path()
 	})
 
@@ -136,7 +156,7 @@ func (e *Engine) Run(ctx context.Context) error {
 			wait = 30
 		}
 		pollCtx, cancel := context.WithTimeout(ctx, time.Duration(wait+50)*time.Second)
-		jobs, err := e.api.pending(pollCtx, wait)
+		jobsResp, err := e.api.pending(pollCtx, wait)
 		cancel()
 		if err != nil {
 			e.st.update(func(s *State) {
@@ -145,6 +165,19 @@ func (e *Engine) Run(ctx context.Context) error {
 				s.LastErrorAt = time.Now().Unix()
 			})
 			e.log.Warnf("领取任务失败：%v", err)
+			// 4.0.27+ 设备密钥被拒：轮换设备身份自愈（有次数上限）
+			if e.handleAuthError(err) {
+				backoff = 0
+				continue
+			}
+			if e.authStopped() {
+				select {
+				case <-ctx.Done():
+					return nil
+				case <-time.After(5 * time.Minute):
+				}
+				continue
+			}
 			if backoff == 0 {
 				backoff = 2 * time.Second
 			} else if backoff < 60*time.Second {
@@ -158,10 +191,19 @@ func (e *Engine) Run(ctx context.Context) error {
 			continue
 		}
 		backoff = 0
+		e.mu.Lock()
+		e.authFails = 0
+		e.authBlocked = false
+		e.mu.Unlock()
 		e.st.update(func(s *State) {
 			s.ServerOK = true
 			s.LastError = ""
+			s.SecretSet = e.api.hasSecret()
+			s.SecretRequired = jobsResp.DeviceSecretRequired
+			s.SecretLegacy = jobsResp.LegacySecret
+			s.AuthError = ""
 		})
+		jobs := jobsResp.Jobs
 		for _, j := range jobs {
 			e.enqueue(j)
 		}
@@ -175,6 +217,60 @@ func (e *Engine) Run(ctx context.Context) error {
 		}
 	}
 	return nil
+}
+
+func (e *Engine) authStopped() bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.authBlocked
+}
+
+// handleAuthError 处理 401（多为 device-secret-required）：
+// 服务端保留密钥而本地丢失（换 U 盘、清缓存）且宽限期已过时，唯一自愈办法是换设备身份，
+// 让服务端按新设备重新签发密钥。最多轮换 3 次，之后停手等人工在 LuCI 点「重置设备身份」。
+func (e *Engine) handleAuthError(err error) bool {
+	var ae *apiError
+	if !errors.As(err, &ae) || ae == nil || ae.Status != http.StatusUnauthorized {
+		return false
+	}
+	root := e.cache.Root()
+
+	e.mu.Lock()
+	e.authFails++
+	n := e.authFails
+	if e.authBlocked {
+		e.mu.Unlock()
+		return false
+	}
+	if n > 3 || root == "" {
+		e.authBlocked = true
+		e.mu.Unlock()
+		e.st.update(func(s *State) {
+			s.AuthError = "设备密钥无效且自动重置已用尽，请在 LuCI 点「重置设备身份」"
+		})
+		e.log.Errorf("设备密钥被拒（%s），自动重置已用尽（%d 次），暂停领取；请在 LuCI 重置设备身份", ae.Code, n-1)
+		return false
+	}
+	e.mu.Unlock()
+
+	newID := "owrt-" + randomHex(6)
+	if err := writeDeviceIDOverride(root, newID); err != nil {
+		e.log.Errorf("写入新设备身份失败：%v", err)
+		return false
+	}
+	if err := clearDeviceSecret(root); err != nil {
+		e.log.Warnf("清除旧设备密钥失败：%v", err)
+	}
+	e.api.devID = newID
+	e.api.secret = ""
+	e.st.update(func(s *State) {
+		s.DeviceID = newID
+		s.SecretSet = false
+		s.LastError = ""
+		s.AuthError = "设备密钥被拒（" + ae.Code + "），已轮换设备身份为 " + newID
+	})
+	e.log.Warnf("设备密钥被服务端拒绝（%s），已轮换设备身份 %s 并重新报到（第 %d/3 次）", ae.Code, newID, n)
+	return true
 }
 
 func (e *Engine) ready() bool {
@@ -192,8 +288,12 @@ func (e *Engine) ready() bool {
 			return false
 		}
 		e.cache.setRoot(r)
+		e.api.setRoot(r)
 		e.api.devID = deriveDeviceID(r)
-		e.st.update(func(s *State) { s.DeviceID = e.api.devID })
+		e.st.update(func(s *State) {
+			s.DeviceID = e.api.devID
+			s.SecretSet = e.api.hasSecret()
+		})
 		if e.log.Path() == "" || !strings.Contains(e.log.Path(), "/var/log/") {
 			e.log.SetPath(defaultLogPath(r))
 		}
@@ -316,15 +416,25 @@ func (e *Engine) handle(parent context.Context, job busJob) {
 	jobCtx, cancel := context.WithTimeout(parent, timeout)
 	var data interface{}
 	var err error
-	switch job.Type {
-	case "ebook-parse":
-		data, err = e.runEbookParse(jobCtx, job, job.Payload)
-	case "ebook-chapter":
-		data, err = e.runEbookChapter(jobCtx, job, job.Payload)
-	case "cover", "intro", "bookinfo":
-		data, err = e.runMediaTask(jobCtx, job.Type, job.Payload)
-	default:
-		err = &parseErrorUnsupported{job.Type}
+	// 4.1.0：管理端停用的书源不再由软总线代理解析（/api/m/sync 的 disabledSources 语义）。
+	// 停用是主动行为，这里直接回 unsupported，让服务端跳过本机、走自己的兜底。
+	if mediaTaskTypes[job.Type] {
+		if src := payloadSource(job.Payload); src != "" && e.bookSourceDisabled(jobCtx, src) {
+			e.log.Warnf("书源已停用，跳过任务 %s source=%s（回传 unsupported）", job.ID, src)
+			err = &parseErrorUnsupported{"source-disabled"}
+		}
+	}
+	if err == nil {
+		switch job.Type {
+		case "ebook-parse":
+			data, err = e.runEbookParse(jobCtx, job, job.Payload)
+		case "ebook-chapter":
+			data, err = e.runEbookChapter(jobCtx, job, job.Payload)
+		case "cover", "intro", "bookinfo":
+			data, err = e.runMediaTask(jobCtx, job.Type, job.Payload)
+		default:
+			err = &parseErrorUnsupported{job.Type}
+		}
 	}
 	cancel()
 
@@ -427,10 +537,12 @@ func (e *Engine) Once(ctx context.Context) error {
 		return err
 	}
 	e.api.devID = deriveDeviceID(e.cache.Root())
-	jobs, err := e.api.pending(ctx, 0)
+	e.api.setRoot(e.cache.Root())
+	resp, err := e.api.pending(ctx, 0)
 	if err != nil {
 		return err
 	}
+	jobs := resp.Jobs
 	fmt.Printf("pending jobs: %d\n", len(jobs))
 	for _, j := range jobs {
 		fmt.Printf("- %s type=%s age=%dms payload=%s\n", j.ID, j.Type, j.Age, truncate(string(j.Payload), 160))

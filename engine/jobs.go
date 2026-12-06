@@ -304,6 +304,10 @@ func jobErrorCode(err error) string {
 	if errors.As(err, &pe) {
 		return pe.Code
 	}
+	var pu *parseErrorUnsupported
+	if errors.As(err, &pu) {
+		return "unsupported"
+	}
 	if errors.Is(err, context.DeadlineExceeded) {
 		return "timeout"
 	}

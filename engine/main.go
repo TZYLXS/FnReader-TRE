@@ -15,7 +15,7 @@ import (
 	"fnparse/parse"
 )
 
-var version = "0.4"
+var version = "0.5"
 
 const defaultConfigPath = "/etc/config/fnparse"
 
@@ -40,6 +40,8 @@ func main() {
 		err = cmdUSB(args)
 	case "clearcache":
 		err = cmdClearCache(args)
+	case "secret":
+		err = cmdSecret(args)
 	case "logs":
 		err = cmdLogs(args)
 	case "parse":
@@ -69,6 +71,7 @@ func printUsage() {
   fnparse test [-c 配置文件]       测试与服务端的连通性/令牌
   fnparse usb                      列出可用挂载点（USB 缓存选盘参考）
   fnparse clearcache [-all]        清理解析缓存（-all 清空，默认按 TTL）
+  fnparse secret [-reset]          查看/重置软总线设备密钥（-reset 换设备身份）
   fnparse logs [-n 行数]           输出最近日志
   fnparse parse <文件> [-format]   本地解析一个文件并打印统计（调试）
   fnparse version                  版本号
@@ -255,6 +258,41 @@ func cmdClearCache(args []string) error {
 	}, "", "  ")
 	fmt.Println(string(out))
 	return err
+}
+
+func cmdSecret(args []string) error {
+	fs := flag.NewFlagSet("secret", flag.ExitOnError)
+	reset := fs.Bool("reset", false, "清除设备密钥并轮换设备身份（需重启引擎）")
+	cfgPath := bindConfig(fs)
+	_ = fs.Parse(args)
+
+	cfg := loadCfgOrDie(*cfgPath)
+	root := resolveRoot(cfg)
+	if root == "" {
+		return fmt.Errorf("缓存目录未就绪，无法读写设备密钥")
+	}
+	secret := loadDeviceSecret(root)
+	id := deriveDeviceID(root)
+	if *reset {
+		if err := clearDeviceSecret(root); err != nil {
+			return err
+		}
+		newID := "owrt-" + randomHex(6)
+		if err := writeDeviceIDOverride(root, newID); err != nil {
+			return err
+		}
+		id, secret = newID, ""
+	}
+	out, _ := json.MarshalIndent(map[string]interface{}{
+		"ok":        true,
+		"cacheDir":  root,
+		"deviceId":  id,
+		"secretSet": secret != "",
+		"secretLen": len(secret),
+		"reset":     *reset,
+	}, "", "  ")
+	fmt.Println(string(out))
+	return nil
 }
 
 func cmdLogs(args []string) error {

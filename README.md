@@ -2,7 +2,7 @@
 
 **FnReader 软总线解析引擎（OpenWrt / LEDE / ARM）**
 
-版本：**0.4（按服务端执行预算收手 + 能力上报，适配 FnReader 服务端 3.0.0 / 软总线 2.6.19）**
+版本：**0.5（软总线 deviceSecret 设备认证 + 停用书源跳过，适配 FnReader 服务端 4.1.0）**
 
 发布说明见 [`RELEASE_NOTES.md`](RELEASE_NOTES.md)。
 
@@ -19,8 +19,11 @@ FnReader（legado-web）默认由服务端或手机 App 解析电子书。TRE �
 功耗低的路由器：
 
 - 承接 2.6.17+ 的 `cover` / `intro` / `bookinfo` 媒体类任务，只读详情页；
-- 详情页优先按服务端书源 `ruleBookInfo` 规则解析（`/api/m/sources.json` 本地缓存 10 分钟），
+- 详情页优先按服务端书源 `ruleBookInfo` 规则解析（`/api/m/sources.json` 本地缓存 5 分钟），
   规则不命中时回退通用网页解析，取不到才回 `ok:false`；
+- 管理端停用的书源直接跳过（4.1.0 `disabledSources` 语义），不再抓详情页；
+- 软总线 `deviceSecret` 设备认证：首次领取时保存服务端下发的密钥，之后 `pending` / `result`
+  都带 `X-Device-Secret`；密钥丢失且过了宽限期会触发 401，此时自动轮换设备身份重建；
 - 领取策略写死：单线程、每次 1 个任务、只领媒体类；服务端误派 `book`/`content` 时
   立即回传 `unsupported`（服务端扣分并兜底），等效隐藏分封顶 50；
 - 解析缓存与书源缓存放在 USB，不写路由器 flash；
@@ -44,10 +47,10 @@ FnReader（legado-web）默认由服务端或手机 App 解析电子书。TRE �
 
 ```sh
 # opkg（OpenWrt 23.05 / 24.10 / LEDE）
-opkg install --force-architecture /tmp/fnparse_0.4_armv7.ipk
+opkg install --force-architecture /tmp/fnparse_0.5_armv7.ipk
 
 # apk（OpenWrt 25.12+ / apk 分支）
-apk add --allow-untrusted /tmp/fnparse_0.4_armv7.apk
+apk add --allow-untrusted /tmp/fnparse_0.5_armv7.apk
 ```
 
 安装后：
@@ -60,7 +63,10 @@ apk add --allow-untrusted /tmp/fnparse_0.4_armv7.apk
 
 从 0.2 升级时，安装脚本会把 `claim_types` 强制改为 `cover,intro,bookinfo`
 （本插件定位已写死为「只承接简介/封面」），并删除废弃的 `concurrency` 项。
-历史版本（0.1 / 0.2）的包归档在 `dist/old/`。
+从 0.4 升级到 0.5 无需改配置：首次领取时服务端会自动下发 `deviceSecret`，
+引擎保存到缓存目录的 `device.secret`（0600）。若换了 U 盘导致密钥丢失，
+LuCI 状态页会出现「密钥异常」，点「重置设备身份」即可（等价于换新设备重新报到）。
+历史版本的包归档在 `dist/old/`。
 
 开机自启由 procd 管理：
 
@@ -98,13 +104,19 @@ logread -f | grep fnparse
 
 - **软总线**：`GET /api/m/remote/pending`（长轮询 + 心跳，60 s 无心跳离线）、
   `POST /api/m/remote/result`；引擎写死 `limit=1`、单线程处理；
+- **设备认证（4.0.27+ / 4.1.0 强制）**：首次 pending 响应带 `deviceSecret`（仅一次），
+  引擎存为 `<缓存目录>/device.secret`（0600），之后所有 pending/result 带
+  `X-Device-Secret`；7 天宽限期内允许不带，超期缺失/错误返回 401
+  `{code:"device-secret-required"}`。密钥丢失时引擎自动轮换设备身份（最多 3 次），
+  LuCI 也可手动「重置设备身份」；
 - **解析桥**：`POST /api/m/ebook/part?sha1&seq&total` 分片上传，part0 清单、正文片 ≤ 50 章
   或约 2 MB；`GET /api/m/ebook/parts` 断点续传；`GET /api/m/ebook/file/<sha1>` 下载；
   本插件 0.3 起不再领取 `ebook-*` 任务，代码保留；
 - **代理桥**：`ebookMode=proxy` 下由服务端派单，超时/掉线由服务端本机兜底，
   本引擎只做节点，不抢服务端状态机；
-- **书源规则**：`GET /api/m/sources.json` 拉书源列表（缓存 10 分钟），按
-  payload 的 `source`（bookSourceUrl）取 `ruleBookInfo` 解析详情页；规则子集见
+- **书源规则**：`GET /api/m/sources.json?all=1` 拉书源列表（缓存 5 分钟），按
+  payload 的 `source`（bookSourceUrl）取 `ruleBookInfo` 解析详情页；`enabled=false`
+  的停用源直接回 `unsupported` 跳过（4.1.0 `disabledSources` 语义）；规则子集见
   [docs/01](docs/01-协议对齐-软总线-解析桥-代理桥.md)；
 - **2.6.17/18 路由**：服务端按隐藏性能分派单（初始 50，成功 +4、失败 −8、慢请求再扣 2）。
   `<55` 的低分设备只派 `media`（`cover`/`intro`/`bookinfo`）。本插件不伪造分数，
@@ -115,6 +127,8 @@ logread -f | grep fnparse
   预算收手（媒体类严格跟随，整本电子书保底 3 分钟，避免服务端已判超时还在跑）；
   同时上报 `cores` / `mem` / `inflight` / `supports`，服务端据此算能力初值分并按
   `book`/`content`/`media` 切额度。不报也能跑，只是按 50 分默认处理；
+- **4.1.0 TOC 任务**：服务端可下发 `toc`（`mode:"cache-merge"`）；本插件只做简介/封面，
+  不改 `supports` 声明，收到时按非媒体类回 `unsupported`，由大屏/客户端处理；
 - **结果幂等**：`/remote/result` 返回 `ok:"duplicate"` / `"stale"`（非锁定设备）/
   `ignored`（调试设备）均视为终态，不再重试；
 - **契约**：`fnreader.ebook.v1`，`k` 仅 `p/h1~h6/quote/hr/img`，`index` 全书连续，
@@ -142,9 +156,10 @@ logread -f | grep fnparse
 ├── books/     原书（按 sha1 命名，Range 续传）
 ├── parsed/    解析结果 JSON.gz（单章补章秒回）
 ├── tmp/       分片/临时文件
-├── sources.json  服务端书源缓存（media 任务用，TTL 10 分钟）
+├── sources.json  服务端书源缓存（media 任务用，TTL 5 分钟，含停用标记）
 ├── state.json 运行状态（LuCI 读）
-└── device.id  设备标识兜底
+├── device.id  设备标识（身份轮换后的覆盖值）
+└── device.secret  软总线设备密钥（0600，4.0.27+ 认证用）
 ```
 
 - 只选真实挂载的可写文件系统（ext4/vfat/exfat/ntfs，`/dev/sd*`、`/dev/mmcblk*`）；
@@ -157,7 +172,8 @@ logread -f | grep fnparse
 ```
 engine/                 Go 引擎源码（纯 stdlib）
   parse/                epub/mobi/pdf/txt 解析器 + rulex.go 书源规则引擎
-  sources.go            书源列表缓存（/api/m/sources.json）
+  sources.go            书源列表缓存 + 停用源标记（/api/m/sources.json）
+  secret.go             设备密钥与设备身份轮换（4.0.27+ 软总线认证）
   assets/cacert.pem     内嵌 CA
 openwrt/
   files/                配置、init、rpcd 脚本
@@ -166,8 +182,8 @@ scripts/
   build_pkg.py          交叉编译 + 打 ipk/apk
   mock_server.py        本地模拟 legado-web，端到端验收
   gen_gbk.py            GBK 表生成
-dist/                   稳定版产物（0.3）
-  old/                  历史 0.1 / 0.2 包
+dist/                   稳定版产物（0.5）
+  old/                  历史包（0.1–0.4）
 docs/                   协议对齐文档
 ```
 
@@ -183,10 +199,10 @@ python scripts/build_pkg.py --build
 产物：
 
 ```
-dist/fnparse_0.3_armv7.ipk
-dist/fnparse_0.3_arm64.ipk
-dist/fnparse_0.3_armv7.apk
-dist/fnparse_0.3_arm64.apk
+dist/fnparse_0.5_armv7.ipk
+dist/fnparse_0.5_arm64.ipk
+dist/fnparse_0.5_armv7.apk
+dist/fnparse_0.5_arm64.apk
 dist/SHA256SUMS
 ```
 
@@ -198,15 +214,17 @@ CGO_ENABLED=0 GOOS=linux GOARCH=arm GOARM=7 go build -trimpath -ldflags "-s -w" 
 CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags "-s -w" -o fnparse-arm64 .
 ```
 
-## 10. 验收记录（0.3）
+## 10. 验收记录（0.5）
 
 - `go test ./parse` 通过：HTML 块规则、实体、GBK、og/meta 与 JSON-LD 详情页提取，
   以及书源规则引擎（class/id/tag/@css 选择器、属性取值、`##正则##`、`||` 多规则、
   `{{}}` 占位、init 地址换算、sources.json 解析）；
-- `go test .` 通过：详情页 HTTP 抓取、`cover`/`intro` 任务回传、result 幂等（duplicate/stale/ignored）；
-- `go vet ./...` 无告警；
+- `go test .` 通过：详情页 HTTP 抓取、`cover`/`intro` 任务回传、result 幂等
+  （duplicate/stale/ignored）、设备密钥落盘与 `X-Device-Secret` 重放、401 错误类型、
+  设备身份轮换、停用书源解析；
+- `go vet ./...` 无告警；`gofmt -l` 无输出；
 - ARMv7 / ARM64 交叉编译产物经 ELF 头校验（machine 0x28 / 0xB7）；
-- 打包脚本产出 0.3 版 ipk/apk，`scripts/verify_pkg.py` 校验版本、架构、领取类型全部通过。
+- 打包脚本产出 0.5 版 ipk/apk，`scripts/verify_pkg.py` 校验版本、架构、领取类型全部通过。
 
 ## 11. 已知限制
 
@@ -221,6 +239,8 @@ CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags "-s -w" -o fnp
   （自动回退通用网页解析）；`ruleBookInfo.init` 只识别能换算成 http(s) 地址的写法；
 - 服务端隐藏分由服务端内部维护，客户端无法直接写死；本插件通过「只领 media +
   对误派任务回传失败」把分数压在低分档，等效封顶 50，但不保证服务端侧数字恒等于 50；
+- 设备密钥只存在本机缓存目录：换 U 盘/清缓存且超过服务端 7 天宽限期时会 401，
+  引擎自动轮换设备身份（最多 3 次），之后需在 LuCI 手动「重置设备身份」；
 - 不实现 `search` / `toc` / `content` / `rank` 与 `ebook-*` 领取（本插件定位只做简介/封面）。
 
 ## 12. 版本
@@ -231,6 +251,7 @@ CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags "-s -w" -o fnp
 | 0.2 | 2026-11-17 | 适配服务端 2.6.17/18：cover/intro/bookinfo 媒体任务、隐藏分路由说明、结果幂等 duplicate/stale/ignored |
 | 0.3 | 2026-11-17 | 书源规则解析（ruleBookInfo 子集）、写死单线程领取、只承接简介/封面、隐藏分等效封顶 50 |
 | 0.4 | 2026-11-22 | 适配服务端 3.0.0 / 软总线 2.6.19：按 `timeoutMs` 预算收手（长任务保底）、上报能力字段、文档同步 |
+| 0.5 | 2026-12-06 | 适配服务端 4.1.0：软总线 `deviceSecret` 设备认证（含 401 自愈与 LuCI 重置）、停用书源跳过、书源缓存 5 分钟、`toc` 任务明确拒绝 |
 
 ## License
 

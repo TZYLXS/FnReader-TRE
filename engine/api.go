@@ -38,8 +38,13 @@ type busJob struct {
 }
 
 type pendingResp struct {
-	Jobs   []busJob `json:"jobs"`
-	WaitMs int      `json:"waitMs"`
+	Jobs                 []busJob `json:"jobs"`
+	WaitMs               int      `json:"waitMs"`
+	ServerTime           int64    `json:"serverTime"`
+	Debug                bool     `json:"debug"`
+	DeviceSecret         string   `json:"deviceSecret"`
+	DeviceSecretRequired bool     `json:"deviceSecretRequired"`
+	LegacySecret         bool     `json:"legacySecret"`
 }
 
 type apiClient struct {
@@ -49,8 +54,27 @@ type apiClient struct {
 	devName string
 	devArch string
 	ver     string
+	root    string
+	secret  string
 	ctl     *http.Client
 	dl      *http.Client
+}
+
+// apiError 保留 HTTP 状态码与服务端 code，便于识别 401 device-secret-required。
+type apiError struct {
+	Status int
+	Code   string
+	Msg    string
+}
+
+func (e *apiError) Error() string {
+	if e.Code != "" {
+		return e.Code + ": " + e.Msg
+	}
+	if e.Msg != "" {
+		return e.Msg
+	}
+	return fmt.Sprintf("HTTP %d", e.Status)
 }
 
 func newHTTPClient() *http.Client {
@@ -89,6 +113,26 @@ func newAPIClient(cfg *Config, devID, devName, version string) *apiClient {
 	}
 }
 
+// setRoot 绑定缓存目录并载入设备密钥（4.0.27+ 软总线认证用）。
+func (c *apiClient) setRoot(root string) {
+	c.root = root
+	c.secret = loadDeviceSecret(root)
+}
+
+// setSecret 保存服务端新签发的设备密钥（落盘 0600）。
+func (c *apiClient) setSecret(secret string) error {
+	secret = strings.TrimSpace(secret)
+	if secret == "" || secret == c.secret {
+		return nil
+	}
+	c.secret = secret
+	return saveDeviceSecret(c.root, secret)
+}
+
+func (c *apiClient) hasSecret() bool {
+	return strings.TrimSpace(c.secret) != ""
+}
+
 func (c *apiClient) absURL(p string) string {
 	if strings.HasPrefix(p, "http://") || strings.HasPrefix(p, "https://") {
 		return p
@@ -115,30 +159,40 @@ func (c *apiClient) newRequest(ctx context.Context, method, p string, q url.Valu
 	if c.token != "" {
 		req.Header.Set("X-Api-Token", c.token)
 	}
+	if c.secret != "" {
+		req.Header.Set("X-Device-Secret", c.secret)
+	}
 	req.Header.Set("User-Agent", "fnparse/"+c.ver+" (openwrt)")
 	return req, nil
 }
 
-func readErrBody(resp *http.Response) string {
+// newAPIError 解析服务端错误体（JSON {error,code} 或纯文本）。
+func newAPIError(resp *http.Response) *apiError {
 	b, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-	s := strings.TrimSpace(string(b))
-	if s == "" {
-		return resp.Status
-	}
-	var e struct {
+	e := &apiError{Status: resp.StatusCode}
+	var body struct {
 		Error string `json:"error"`
 		Code  string `json:"code"`
 	}
-	if json.Unmarshal(b, &e) == nil && e.Error != "" {
-		if e.Code != "" {
-			return e.Code + ": " + e.Error
+	if json.Unmarshal(b, &body) == nil {
+		e.Code = strings.TrimSpace(body.Code)
+		e.Msg = strings.TrimSpace(body.Error)
+	}
+	if e.Msg == "" {
+		s := strings.TrimSpace(string(b))
+		if len(s) > 200 {
+			s = s[:200]
 		}
-		return e.Error
+		if s == "" {
+			s = resp.Status
+		}
+		e.Msg = s
 	}
-	if len(s) > 200 {
-		s = s[:200]
-	}
-	return fmt.Sprintf("HTTP %d: %s", resp.StatusCode, s)
+	return e
+}
+
+func readErrBody(resp *http.Response) string {
+	return newAPIError(resp).Error()
 }
 
 func (c *apiClient) getJSON(ctx context.Context, p string, q url.Values, out interface{}) error {
@@ -152,7 +206,7 @@ func (c *apiClient) getJSON(ctx context.Context, p string, q url.Values, out int
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return errors.New(readErrBody(resp))
+		return newAPIError(resp)
 	}
 	if out == nil {
 		return nil
@@ -179,7 +233,7 @@ func (c *apiClient) postJSON(ctx context.Context, p string, q url.Values, in, ou
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return errors.New(readErrBody(resp))
+		return newAPIError(resp)
 	}
 	if out == nil {
 		return json.NewDecoder(io.LimitReader(resp.Body, 8<<20)).Decode(&struct{}{})
@@ -224,9 +278,9 @@ func memTotalMb() int {
 	return 0
 }
 
-func (c *apiClient) pending(ctx context.Context, wait int) ([]busJob, error) {
+func (c *apiClient) pending(ctx context.Context, wait int) (pendingResp, error) {
 	if c.token == "" {
-		return nil, errors.New("未配置访问令牌（Token）")
+		return pendingResp{}, errors.New("未配置访问令牌（Token）")
 	}
 	q := url.Values{
 		"id":    {c.devID},
@@ -243,14 +297,20 @@ func (c *apiClient) pending(ctx context.Context, wait int) ([]busJob, error) {
 	}
 	var out pendingResp
 	if err := c.getJSON(ctx, "/api/m/remote/pending", q, &out); err != nil {
-		return nil, err
+		return pendingResp{}, err
 	}
-	return out.Jobs, nil
+	// 4.0.27+：首次报到时服务端下发 deviceSecret（仅一次），必须落盘并后续带回。
+	if err := c.setSecret(out.DeviceSecret); err != nil {
+		return out, fmt.Errorf("保存设备密钥失败：%w", err)
+	}
+	return out, nil
 }
 
 // fetchSources 拉取服务端书源列表（Legado 导出格式），供 media 任务的书源规则解析使用。
+// all=1 让服务端把已停用的源也一起返回（带 enabled 字段），
+// 引擎据此跳过停用源；老服务端不认识该参数，行为不变。
 func (c *apiClient) fetchSources(ctx context.Context) ([]byte, error) {
-	req, err := c.newRequest(ctx, http.MethodGet, "/api/m/sources.json", nil, nil)
+	req, err := c.newRequest(ctx, http.MethodGet, "/api/m/sources.json", url.Values{"all": {"1"}}, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -470,6 +530,10 @@ func (c *apiClient) Bus(ctx context.Context) (map[string]interface{}, error) {
 
 // deriveDeviceID 用 MAC 或 machine-id 生成稳定设备 id；都拿不到就落盘一个随机值。
 func deriveDeviceID(cacheRoot string) string {
+	// 缓存目录里的 device.id 是显式覆盖值（设备身份轮换会写新值），优先级最高。
+	if v := readDeviceIDOverride(cacheRoot); v != "" {
+		return v
+	}
 	var seed string
 	if b, err := os.ReadFile("/etc/machine-id"); err == nil {
 		seed = strings.TrimSpace(string(b))

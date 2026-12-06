@@ -22,27 +22,31 @@ type JobInfo struct {
 
 // State 是引擎对外的状态快照，fnparse status 和 LuCI 都读它。
 type State struct {
-	UpdatedAt   int64    `json:"updatedAt"`
-	PID         int      `json:"pid"`
-	StartedAt   int64    `json:"startedAt"`
-	Version     string   `json:"version"`
-	DeviceID    string   `json:"deviceId"`
-	DeviceName  string   `json:"deviceName"`
-	Server      string   `json:"server"`
-	TokenSet    bool     `json:"tokenSet"`
-	CacheDir    string   `json:"cacheDir"`
-	CacheReady  bool     `json:"cacheReady"`
-	CacheUsedMB int64    `json:"cacheUsedMB"`
-	CacheFreeMB int64    `json:"cacheFreeMB"`
-	Inflight    int      `json:"inflight"`
-	Done        int      `json:"done"`
-	Failed      int      `json:"failed"`
-	Last        *JobInfo `json:"last,omitempty"`
-	LastError   string   `json:"lastError,omitempty"`
-	LastErrorAt int64    `json:"lastErrorAt,omitempty"`
-	ServerOK    bool     `json:"serverOk"`
-	LogPath     string   `json:"logPath,omitempty"`
-	Mounts      []Mount  `json:"mounts,omitempty"`
+	UpdatedAt      int64    `json:"updatedAt"`
+	PID            int      `json:"pid"`
+	StartedAt      int64    `json:"startedAt"`
+	Version        string   `json:"version"`
+	DeviceID       string   `json:"deviceId"`
+	DeviceName     string   `json:"deviceName"`
+	Server         string   `json:"server"`
+	TokenSet       bool     `json:"tokenSet"`
+	SecretSet      bool     `json:"secretSet"`
+	SecretRequired bool     `json:"secretRequired"`
+	SecretLegacy   bool     `json:"secretLegacy"`
+	AuthError      string   `json:"authError,omitempty"`
+	CacheDir       string   `json:"cacheDir"`
+	CacheReady     bool     `json:"cacheReady"`
+	CacheUsedMB    int64    `json:"cacheUsedMB"`
+	CacheFreeMB    int64    `json:"cacheFreeMB"`
+	Inflight       int      `json:"inflight"`
+	Done           int      `json:"done"`
+	Failed         int      `json:"failed"`
+	Last           *JobInfo `json:"last,omitempty"`
+	LastError      string   `json:"lastError,omitempty"`
+	LastErrorAt    int64    `json:"lastErrorAt,omitempty"`
+	ServerOK       bool     `json:"serverOk"`
+	LogPath        string   `json:"logPath,omitempty"`
+	Mounts         []Mount  `json:"mounts,omitempty"`
 }
 
 type stateStore struct {

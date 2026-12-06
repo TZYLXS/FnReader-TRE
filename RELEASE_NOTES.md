@@ -1,3 +1,51 @@
+# FnReader-TRE 0.5
+
+**2026-12-06 · 适配 FnReader 服务端 4.1.0：软总线 deviceSecret 设备认证 + 停用书源跳过**
+
+OpenWrt / LEDE / ARM 软总线解析桥，纯静态 Go 二进制，LuCI 管理，解析缓存放 USB。
+
+## 本版变更
+
+### 软总线设备认证（4.0.27 起，4.1.0 强制）
+
+- 首次 `GET /api/m/remote/pending` 时服务端在响应里下发 `deviceSecret`（仅一次），
+  引擎立即落盘到 `<缓存目录>/device.secret`（权限 0600）；
+- 之后所有 `pending` / `result` 请求带 `X-Device-Secret`；
+- 服务端保留 7 天迁移宽限期，超期缺失或错误返回 `401 {code:"device-secret-required"}`；
+- **自愈**：密钥丢失（换 U 盘、清缓存）且宽限期已过时，引擎自动轮换设备身份
+  （清密钥 + 写新的 `device.id`）让服务端按新设备重新签发，最多 3 次；
+  用尽后停止领取并在 LuCI 状态页提示，可手动点「重置设备身份」（`rpcd resetdevice`）；
+- 新增 CLI：`fnparse secret`（查看状态）、`fnparse secret -reset`（重置身份）。
+
+### 停用书源（4.1.0 disabledSources）
+
+- 书源列表改请求 `/api/m/sources.json?all=1`，读取 `enabled` 字段；
+- 管理端停用的源（`enabled:false`）不再抓详情页，收到对应任务直接回 `unsupported`，
+  由服务端跳过本机；老服务端不认识 `all=1`，行为不变；
+- 书源缓存 TTL 由 10 分钟收紧到 **5 分钟**，停用能在数分钟内生效。
+
+### TOC 合并任务（4.1.0）
+
+- 服务端可下发 `toc`（payload 含 `chapters`、`mode:"cache-merge"`）；本插件定位只做
+  简介/封面，`supports` 仍只声明 `cover,intro,bookinfo`，收到按非媒体类回 `unsupported`，
+  由大屏 / 客户端处理。
+
+### 其他
+
+- 版本 0.4 → 0.5；LuCI 状态页新增「设备密钥」「密钥异常」两行与「重置设备身份」按钮；
+  新增 rpcd 方法 `secret` / `resetdevice` 并同步 ACL；
+- 引擎错误体解析改为结构化 `apiError`（保留 HTTP 状态码 + 服务端 `code`），
+  便于识别 401；`unsupported` 现在能正确作为回传错误码（此前落到 `io`）；
+- 新增单测：密钥落盘与请求头重放、401 类型、设备身份轮换、停用书源解析。
+
+### 兼容
+
+- 配置项无变化，0.4 升 0.5 直接覆盖安装即可；
+- 老服务端（无 `deviceSecret`）不返回该字段，引擎按「无密钥」运行，行为与 0.4 一致；
+- 领取策略不变：单线程、`limit=1`、只领媒体类。
+
+---
+
 # FnReader-TRE 0.4
 
 **2026-11-22 · 适配 FnReader 服务端 3.0.0 / 软总线 2.6.19：按执行预算收手 + 能力上报**

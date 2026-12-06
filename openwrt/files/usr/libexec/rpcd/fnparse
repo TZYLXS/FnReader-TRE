@@ -14,6 +14,8 @@ list)
   "version": {},
   "logs": { "lines": 0 },
   "clearcache": { "all": 0 },
+  "secret": {},
+  "resetdevice": {},
   "restart": {}
 }
 EOF
@@ -42,6 +44,14 @@ clearcache)
 	*'"all"'*true*) $PROG clearcache -all 2>&1 ;;
 	*) $PROG clearcache 2>&1 ;;
 	esac
+	;;
+secret)
+	$PROG secret 2>&1
+	;;
+resetdevice)
+	$PROG secret -reset 2>&1
+	/etc/init.d/fnparse restart >/dev/null 2>&1
+	printf '{"ok":true}\n'
 	;;
 restart)
 	/etc/init.d/fnparse restart >/dev/null 2>&1

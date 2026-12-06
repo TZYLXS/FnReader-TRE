@@ -8,7 +8,8 @@
 					"test",
 					"usb",
 					"logs",
-					"version"
+					"version",
+					"secret"
 				]
 			},
 			"uci": [ "fnparse" ]
@@ -17,7 +18,8 @@
 			"ubus": {
 				"fnparse": [
 					"restart",
-					"clearcache"
+					"clearcache",
+					"resetdevice"
 				]
 			},
 			"uci": [ "fnparse" ]
